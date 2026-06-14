@@ -3,12 +3,13 @@
 SUPPORT="$HOME/Library/Application Support/AceStreamPlayer"
 PY="$(command -v python3 || echo /opt/homebrew/bin/python3)"
 LOG="$HOME/Library/Logs/AceStream Player.log"
+OSASCRIPT="/usr/bin/osascript"
 mkdir -p "$HOME/Library/Logs"
 
 choose_action() {
-  osascript <<'OSA'
+  "$OSASCRIPT" - <<'OSA'
 try
-  set acts to {"Play in VLC", "Picture-in-Picture", "Cast to TV", "Stop Playback", "Stop Engine"}
+  set acts to {"Play in VLC", "Picture-in-Picture", "Cast to TV", "Play in VLC (VPN)", "Cast to TV (VPN)", "Connect VPN", "Disconnect VPN", "VPN Settings", "Sync Settings", "Stop Playback", "Stop Engine"}
   set a to choose from list acts with prompt "What do you want to do?" with title "AceStream" default items {"Play in VLC"}
   if a is false then return ""
   return item 1 of a
@@ -19,7 +20,7 @@ OSA
 }
 
 ask_link() {
-  osascript <<'OSA'
+  "$OSASCRIPT" - <<'OSA'
 try
   set r to display dialog "Paste acestream:// link or 40-char hash:" default answer "" buttons {"Cancel", "OK"} default button "OK" with title "AceStream"
   if button returned of r is "OK" then return text returned of r
@@ -32,45 +33,61 @@ OSA
 
 err_dialog() {
   local msg
-  msg="$(printf '%s' "$1" | tail -1 | sed 's/"/\\"/g')"
-  osascript -e "display dialog \"AceStream failed:\n\n$msg\" buttons {\"OK\"} with title \"AceStream\" with icon caution"
-}
+  msg="$(printf '%s' "$1" | tail -1 | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  "$OSASCRIPT" - <<OSA
+display dialog "AceStream failed:
 
-notify() {
-  osascript -e "display notification \"$2\" with title \"$1\""
-}
-
-launch_vlc_play() {
-  local url="$1"
-  osascript <<OSA
-tell application "VLC"
-  activate
-  open location "$url"
-end tell
+${msg}" buttons {"OK"} with title "AceStream" with icon caution
 OSA
 }
 
+notify() {
+  "$OSASCRIPT" - <<OSA
+display notification "$2" with title "$1"
+OSA
+}
+
+launch_vlc_play() {
+  ACE_STREAM_URL="$1" "$PY" -c "
+import os, sys
+sys.path.insert(0, '$SUPPORT')
+import acestream_play as p
+p.launch_vlc(os.environ['ACE_STREAM_URL'])
+"
+}
+
 launch_vlc_pip() {
-  local url="$1"
-  open -na "/Applications/VLC.app" --args "$url" \
-    --video-on-top --qt-minimal-view --width=480 --height=270
+  ACE_STREAM_URL="$1" "$PY" -c "
+import os, sys
+sys.path.insert(0, '$SUPPORT')
+import acestream_play as p
+p.launch_vlc(os.environ['ACE_STREAM_URL'], pip=True)
+"
 }
 
 launch_vlc_cast() {
-  local url="$1" ip="$2"
-  "/Applications/VLC.app/Contents/MacOS/VLC" "$url" \
-    --sout "#chromecast{ip=${ip}}" \
-    --demux-filter=demux_chromecast \
-    --sout-chromecast-conversion-quality=1 \
-    >/dev/null 2>&1 &
-  disown
+  ACE_STREAM_URL="$1" ACE_CAST_IP="$2" "$PY" -c "
+import os, sys
+sys.path.insert(0, '$SUPPORT')
+import acestream_play as p
+p.launch_vlc_cast(os.environ['ACE_STREAM_URL'], os.environ['ACE_CAST_IP'])
+"
+}
+
+sync_settings() {
+  "$PY" "$SUPPORT/cli.py" --sync-settings
 }
 
 prepare_engine() {
   local link="$1"
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] prepare: $link" >> "$LOG"
+  local vpn="${2:-}"
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] prepare: $link vpn=${vpn:-no}" >> "$LOG"
   local out
-  out="$("$PY" "$SUPPORT/cli.py" --prepare "$link" 2>&1)"
+  if [ -n "$vpn" ]; then
+    out="$("$PY" "$SUPPORT/cli.py" --vpn --prepare "$link" 2>&1)"
+  else
+    out="$("$PY" "$SUPPORT/cli.py" --prepare "$link" 2>&1)"
+  fi
   local st=$?
   echo "$out" >> "$LOG"
   if [ $st -ne 0 ]; then
@@ -78,6 +95,33 @@ prepare_engine() {
     return 1
   fi
   printf '%s' "$out" | tail -1
+}
+
+vpn_settings() {
+  local current result country
+  current="$("$PY" -c "import json; from pathlib import Path; c=Path('$SUPPORT/config.json'); print(json.loads(c.read_text()).get('vpn',{}).get('country','') if c.is_file() else '')" 2>/dev/null)"
+  result="$("$OSASCRIPT" - <<OSA
+try
+  set r to display dialog "Preferred NordVPN country (leave empty for quick connect):" default answer "$current" buttons {"Cancel", "Save"} default button "Save" with title "AceStream VPN"
+  if button returned of r is "Save" then return "SAVE:" & text returned of r
+  return "CANCEL:"
+on error
+  return "CANCEL:"
+end try
+OSA
+)"
+  [[ "$result" == CANCEL:* ]] && exit 0
+  country="${result#SAVE:}"
+  "$PY" -c "
+import json
+from pathlib import Path
+p = Path('$SUPPORT/config.json')
+cfg = json.loads(p.read_text()) if p.is_file() else {}
+cfg.setdefault('vpn', {})['country'] = '''$country'''.strip()
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_text(json.dumps(cfg, indent=2))
+" >> "$LOG" 2>&1
+  notify "AceStream" "VPN country saved."
 }
 
 ACTION="$(choose_action)"
@@ -105,11 +149,17 @@ case "$ACTION" in
     notify "AceStream" "Scanning for TVs…"
     DEVS="$("$PY" -c "import sys; sys.path.insert(0,'$SUPPORT'); import acestream_play as p; [print(f'{n}|{ip}') for n,ip in p.discover_chromecasts()]" 2>/dev/null)"
     if [ -z "$DEVS" ]; then
-      osascript -e 'display dialog "No TVs found.\n\nMake sure the Mi TV Stick is on and on the same Wi-Fi." buttons {"OK"} with title "AceStream" with icon caution'
+      "$OSASCRIPT" - <<'OSA'
+display dialog "No TVs found.
+
+Make sure the Mi TV Stick is on and on the same Wi-Fi.
+
+If VPN is on, disable \"Stay invisible on local network\" in NordVPN." buttons {"OK"} with title "AceStream" with icon caution
+OSA
       exit 0
     fi
     NAMES="$(printf '%s' "$DEVS" | sed 's/|/  —  /')"
-    PICK="$(osascript <<OSA
+    PICK="$("$OSASCRIPT" - <<OSA
 try
   set opts to paragraphs of "$NAMES"
   set a to choose from list opts with prompt "Choose a TV:" with title "AceStream"
@@ -127,6 +177,61 @@ OSA
     pkill -x VLC 2>/dev/null; sleep 1
     launch_vlc_cast "$URL" "$IP"
     notify "AceStream" "Casting to TV. Buffering 30-60s."
+    ;;
+  "Play in VLC (VPN)")
+    L="$(ask_link)"; [ -z "$L" ] && exit 0
+    notify "AceStream" "Connecting VPN and starting engine…"
+    URL="$(prepare_engine "$L" vpn)" || exit 1
+    notify "AceStream" "Opening VLC…"
+    launch_vlc_play "$URL"
+    notify "AceStream" "Stream opened via VPN. Buffering 30-60s."
+    ;;
+  "Cast to TV (VPN)")
+    L="$(ask_link)"; [ -z "$L" ] && exit 0
+    notify "AceStream" "Connecting VPN and scanning for TVs…"
+    DEVS="$("$PY" -c "import sys; sys.path.insert(0,'$SUPPORT'); import acestream_play as p; p.warn_vpn_cast(); [print(f'{n}|{ip}') for n,ip in p.discover_chromecasts()]" 2>/dev/null)"
+    if [ -z "$DEVS" ]; then
+      "$OSASCRIPT" - <<'OSA'
+display dialog "No TVs found.
+
+With VPN on, open NordVPN → Settings and turn OFF \"Stay invisible on local network\" (allow LAN access)." buttons {"OK"} with title "AceStream" with icon caution
+OSA
+      exit 0
+    fi
+    NAMES="$(printf '%s' "$DEVS" | sed 's/|/  —  /')"
+    PICK="$("$OSASCRIPT" - <<OSA
+try
+  set opts to paragraphs of "$NAMES"
+  set a to choose from list opts with prompt "Choose a TV:" with title "AceStream"
+  if a is false then return ""
+  return item 1 of a
+on error
+  return ""
+end try
+OSA
+)"
+    [ -z "$PICK" ] && exit 0
+    IP="$(printf '%s' "$PICK" | sed 's/.*—//' | tr -d ' ')"
+    notify "AceStream" "Connecting VPN and casting to $IP…"
+    URL="$(prepare_engine "$L" vpn)" || exit 1
+    pkill -x VLC 2>/dev/null; sleep 1
+    launch_vlc_cast "$URL" "$IP"
+    notify "AceStream" "Casting via VPN. Buffering 30-60s."
+    ;;
+  "Connect VPN")
+    OUT="$("$PY" "$SUPPORT/cli.py" --vpn-connect 2>&1)"; st=$?; echo "$OUT" >> "$LOG"
+    if [ $st -ne 0 ]; then err_dialog "$OUT"; exit 1; fi
+    notify "AceStream" "VPN connected."
+    ;;
+  "Disconnect VPN")
+    OUT="$("$PY" "$SUPPORT/cli.py" --vpn-disconnect 2>&1)"; echo "$OUT" >> "$LOG"
+    notify "AceStream" "VPN disconnected."
+    ;;
+  "VPN Settings")
+    vpn_settings
+    ;;
+  "Sync Settings")
+    sync_settings
     ;;
   "Stop Playback")
     pkill -x VLC 2>/dev/null || true
