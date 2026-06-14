@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# AceStream.app — double-click launcher
+SUPPORT="$HOME/Library/Application Support/AceStreamPlayer"
+PY="$(command -v python3 || echo /opt/homebrew/bin/python3)"
+LOG="$HOME/Library/Logs/AceStream Player.log"
+mkdir -p "$HOME/Library/Logs"
+
+choose_action() {
+  osascript <<'OSA'
+try
+  set acts to {"Play in VLC", "Picture-in-Picture", "Cast to TV", "Stop Playback", "Stop Engine"}
+  set a to choose from list acts with prompt "What do you want to do?" with title "AceStream" default items {"Play in VLC"}
+  if a is false then return ""
+  return item 1 of a
+on error
+  return ""
+end try
+OSA
+}
+
+ask_link() {
+  osascript <<'OSA'
+try
+  set r to display dialog "Paste acestream:// link or 40-char hash:" default answer "" buttons {"Cancel", "OK"} default button "OK" with title "AceStream"
+  if button returned of r is "OK" then return text returned of r
+  return ""
+on error
+  return ""
+end try
+OSA
+}
+
+err_dialog() {
+  local msg
+  msg="$(printf '%s' "$1" | tail -1 | sed 's/"/\\"/g')"
+  osascript -e "display dialog \"AceStream failed:\n\n$msg\" buttons {\"OK\"} with title \"AceStream\" with icon caution"
+}
+
+notify() {
+  osascript -e "display notification \"$2\" with title \"$1\""
+}
+
+launch_vlc_play() {
+  local url="$1"
+  osascript <<OSA
+tell application "VLC"
+  activate
+  open location "$url"
+end tell
+OSA
+}
+
+launch_vlc_pip() {
+  local url="$1"
+  open -na "/Applications/VLC.app" --args "$url" \
+    --video-on-top --qt-minimal-view --width=480 --height=270
+}
+
+launch_vlc_cast() {
+  local url="$1" ip="$2"
+  "/Applications/VLC.app/Contents/MacOS/VLC" "$url" \
+    --sout "#chromecast{ip=${ip}}" \
+    --demux-filter=demux_chromecast \
+    --sout-chromecast-conversion-quality=1 \
+    >/dev/null 2>&1 &
+  disown
+}
+
+prepare_engine() {
+  local link="$1"
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] prepare: $link" >> "$LOG"
+  local out
+  out="$("$PY" "$SUPPORT/cli.py" --prepare "$link" 2>&1)"
+  local st=$?
+  echo "$out" >> "$LOG"
+  if [ $st -ne 0 ]; then
+    err_dialog "$out"
+    return 1
+  fi
+  printf '%s' "$out" | tail -1
+}
+
+ACTION="$(choose_action)"
+[ -z "$ACTION" ] && exit 0
+
+case "$ACTION" in
+  "Play in VLC")
+    L="$(ask_link)"; [ -z "$L" ] && exit 0
+    notify "AceStream" "Starting Docker and engine…"
+    URL="$(prepare_engine "$L")" || exit 1
+    notify "AceStream" "Opening VLC…"
+    launch_vlc_play "$URL"
+    notify "AceStream" "Stream opened. Buffering 30-60s."
+    ;;
+  "Picture-in-Picture")
+    L="$(ask_link)"; [ -z "$L" ] && exit 0
+    notify "AceStream" "Starting…"
+    URL="$(prepare_engine "$L")" || exit 1
+    pkill -x VLC 2>/dev/null; sleep 1
+    launch_vlc_pip "$URL"
+    notify "AceStream" "Picture-in-Picture opened."
+    ;;
+  "Cast to TV")
+    L="$(ask_link)"; [ -z "$L" ] && exit 0
+    notify "AceStream" "Scanning for TVs…"
+    DEVS="$("$PY" -c "import sys; sys.path.insert(0,'$SUPPORT'); import acestream_play as p; [print(f'{n}|{ip}') for n,ip in p.discover_chromecasts()]" 2>/dev/null)"
+    if [ -z "$DEVS" ]; then
+      osascript -e 'display dialog "No TVs found.\n\nMake sure the Mi TV Stick is on and on the same Wi-Fi." buttons {"OK"} with title "AceStream" with icon caution'
+      exit 0
+    fi
+    NAMES="$(printf '%s' "$DEVS" | sed 's/|/  —  /')"
+    PICK="$(osascript <<OSA
+try
+  set opts to paragraphs of "$NAMES"
+  set a to choose from list opts with prompt "Choose a TV:" with title "AceStream"
+  if a is false then return ""
+  return item 1 of a
+on error
+  return ""
+end try
+OSA
+)"
+    [ -z "$PICK" ] && exit 0
+    IP="$(printf '%s' "$PICK" | sed 's/.*—//' | tr -d ' ')"
+    notify "AceStream" "Starting engine and casting to $IP…"
+    URL="$(prepare_engine "$L")" || exit 1
+    pkill -x VLC 2>/dev/null; sleep 1
+    launch_vlc_cast "$URL" "$IP"
+    notify "AceStream" "Casting to TV. Buffering 30-60s."
+    ;;
+  "Stop Playback")
+    pkill -x VLC 2>/dev/null || true
+    notify "AceStream" "VLC closed."
+    ;;
+  "Stop Engine")
+    OUT="$("$PY" "$SUPPORT/cli.py" --stop 2>&1)"; echo "$OUT" >> "$LOG"
+    notify "AceStream" "Engine stopped."
+    ;;
+esac
